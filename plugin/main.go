@@ -63,14 +63,33 @@ func (p *finderPlugin) OnInit() error {
 
 	cron := configString("scan_cron")
 	if cron != "" {
-		id, err := host.SchedulerScheduleRecurring(cron, "scan", "flac-duplicate-scan")
+		// NOTE: do NOT pass a fixed schedule ID here. Navidrome rejects
+		// a second registration with the same ID ("schedule ID already
+		// exists"), and OnInit runs again on every reload/config save.
+		// An empty ID makes Navidrome generate a fresh one each time.
+		id, err := host.SchedulerScheduleRecurring(cron, "scan", "")
 		if err != nil {
 			pdk.Log(pdk.LogError, manifestLog+": failed to schedule scan ("+cron+"): "+err.Error())
 		} else {
 			pdk.Log(pdk.LogInfo, fmt.Sprintf("%s: scheduled scan %q (id=%s)", manifestLog, cron, id))
 		}
 	} else {
-		pdk.Log(pdk.LogInfo, manifestLog+": no cron set — scans run on demand via the `scan-now` task payload (see README).")
+		pdk.Log(pdk.LogInfo, manifestLog+": no cron set — trigger a scan from the plugin settings (\"Run scan now\" toggle), see README.")
+	}
+
+	// "Run now" without a button: Navidrome plugin settings are the only
+	// UI a plugin gets (no custom pages/buttons in the plugin API), and
+	// saving settings re-runs OnInit. So a boolean toggle in settings
+	// that the admin flips on + saves acts as a Run-now button. It is a
+	// one-shot: a task is enqueued immediately, and the admin flips the
+	// toggle back off (or it can stay on — every save re-triggers).
+	if configBool("run_scan_now") {
+		pdk.Log(pdk.LogInfo, manifestLog+": \"Run scan now\" is ON — enqueueing a scan immediately.")
+		if _, err := host.TaskEnqueue(queueName, []byte("scan")); err != nil {
+			pdk.Log(pdk.LogError, manifestLog+": run-now enqueue failed: "+err.Error())
+		} else {
+			pdk.Log(pdk.LogInfo, manifestLog+": scan enqueued (turn \"Run scan now\" back OFF afterwards).")
+		}
 	}
 	return nil
 }
@@ -105,6 +124,7 @@ func (p *finderPlugin) OnTaskExecute(req taskworker.TaskExecuteRequest) (string,
 	if action == "" {
 		action = "scan"
 	}
+	pdk.Log(pdk.LogInfo, fmt.Sprintf("%s: scan task started (action=%s, attempt=%d)", manifestLog, action, req.Attempt))
 
 	libs, err := host.LibraryGetAllLibraries()
 	if err != nil {
@@ -149,8 +169,14 @@ func (p *finderPlugin) OnTaskExecute(req taskworker.TaskExecuteRequest) (string,
 
 	rep := BuildReport(libIDs, len(records), groups, errs, time.Now().Unix())
 	data, _ := MarshalReport(rep)
-	if err := os.WriteFile(filepath.Join(storageDir, reportFile), data, 0o600); err != nil {
+	// Write through the Storage host service (not bare os.WriteFile on
+	// "/storage/...") so the report lands in the same underlying folder
+	// even if the sandbox mount path ever differs from the host path.
+	if err := writeStorageFile(storageDir, reportFile, data); err != nil {
 		errs = append(errs, "write report: "+err.Error())
+		pdk.Log(pdk.LogError, manifestLog+": failed to write report.json: "+err.Error())
+	} else {
+		pdk.Log(pdk.LogInfo, fmt.Sprintf("%s: report written to %s/%s", manifestLog, storageDir, reportFile))
 	}
 
 	summary := fmt.Sprintf("%s: scanned %d FLAC files in %d libraries, found %d duplicate group(s), %d duplicate file(s), %.1f MiB reclaimable",
@@ -220,6 +246,22 @@ func copyFile(src, dst string) error {
 		return err
 	}
 	return out.Close()
+}
+
+// writeStorageFile writes name (relative to the plugin storage folder)
+// using the Storage host service.
+func writeStorageFile(storageDir, name string, data []byte) error {
+	// Preferred: the host Storage service, addressed relative to the
+	// storage folder ("report.json", not "/storage/report.json").
+	if w, err := host.StorageCreate(name); err == nil {
+		if _, err := w.Write(data); err != nil {
+			w.Close()
+			return err
+		}
+		return w.Close()
+	}
+	// Fallback: direct write at the guest mount path.
+	return os.WriteFile(filepath.Join(storageDir, name), data, 0o600)
 }
 
 // --- hash cache (persisted in plugin storage) --------------------------------

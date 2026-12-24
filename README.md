@@ -88,18 +88,29 @@ This produces `flac-duplicate-finder.ndp` and (optionally)
 4. *(Only needed to move duplicates)* grant write access:
    `navidrome plugin edit flac-duplicate-finder --write-access`
 5. Configure under the plugin's settings:
-   - `scan_cron` — e.g. `0 4 * * 0` for Sundays 04:00. Leave empty to
-     scan only on demand.
+   - `run_scan_now` — the "Run now" toggle (see below).
+   - `scan_cron` — e.g. `0 4 * * 0` for Sundays 04:00, or `@every 1h`.
+     Leave empty to scan only on demand.
    - `auto_quarantine` — **off by default.** When on, each scan also
      moves duplicates into quarantine.
 
-### Triggering a scan on demand
+### Triggering a scan on demand ("Run now")
 
-Navidrome plugins have no "run now" button, so a scan is enqueued as a
-background task. Easiest way: set a cron expression that has effectively
-already passed (e.g. `* * * * *` = every minute) — the plugin enqueues a
-scan on each tick. For a one-off, temporarily set the cron, watch the
-log (`plugin=flac-duplicate-finder`), then clear it.
+Navidrome's plugin API has **no custom UI** — a plugin cannot add a
+button (or any page) to the Navidrome web interface. The closest
+equivalent, and what this plugin uses: plugin **settings** are the
+only UI a plugin gets, and saving settings re-initialises the plugin.
+So **"Run scan now"** is a boolean toggle in the plugin's settings:
+
+1. **Settings → Plugins → FLAC Duplicate Finder**
+2. Turn **Run scan now** ON → **Save**
+3. A scan is enqueued immediately (watch the log for
+   `scan task started` … `scanned N FLAC files`).
+4. Turn **Run scan now** back OFF and Save, so the next settings save
+   doesn't re-trigger a scan.
+
+(Setting a fast cron like `* * * * *` also works, but the toggle above
+is simpler and immediate.)
 
 After a scan, look for:
 

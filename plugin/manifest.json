@@ -1,17 +1,23 @@
 {
   "name": "FLAC Duplicate Finder",
   "author": "Navidrome user",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Scans FLAC files in your Navidrome libraries for exact duplicates (same file size + same SHA-256 hash). Writes a report, and can optionally move duplicates to a quarantine folder for review — it never hard-deletes files.",
   "website": "https://www.navidrome.org/docs/usage/features/plugins/",
   "config": {
     "schema": {
       "type": "object",
       "properties": {
+        "run_scan_now": {
+          "type": "boolean",
+          "title": "Run scan now (one-shot)",
+          "description": "Navidrome plugins cannot add a Run button to the UI, so this toggle is it: turn it ON and Save — a scan starts immediately. Turn it back OFF afterwards (every Save with it on re-triggers a scan).",
+          "default": false
+        },
         "scan_cron": {
           "type": "string",
           "title": "Scan schedule (cron expression)",
-          "description": "Leave empty to only scan on demand (see README). Example: 0 4 * * 0 = Sundays 04:00.",
+          "description": "Leave empty to scan only on demand via \"Run scan now\". Example: 0 4 * * 0 = Sundays 04:00. Navidrome also accepts @every 5m style descriptors.",
           "default": ""
         },
         "auto_quarantine": {
