@@ -1,10 +1,6 @@
 package main
 
-// Core duplicate-detection logic.
-//
-// This file intentionally uses ONLY the Go standard library, so the same
-// logic can be unit-tested with plain `go test` on a desktop (see
-// ../scanner) and compiled to Wasm with TinyGo for the Navidrome plugin.
+// Core duplicate-detection logic. Standard library only.
 //
 // Algorithm (classic 3-stage dedupe, cheapest first):
 //  1. Group FLAC files by exact byte size. Different size -> never a
@@ -32,15 +28,10 @@ import (
 
 // FileRecord is everything we know about one FLAC file.
 type FileRecord struct {
-	Path string `json:"path"`
-	Size int64  `json:"size"`
-	// GuestPath is the path inside the plugin sandbox, e.g.
-	// /libraries/1/Artist/Album/track.flac. Empty for the CLI scanner,
-	// where Path already is the real filesystem path.
-	GuestPath    string `json:"guestPath,omitempty"`
-	PartialHash  string `json:"partialHash,omitempty"`
-	FullHash     string `json:"fullHash,omitempty"`
-	ScannedAt    int64  `json:"scannedAt,omitempty"` // unix seconds, from cache
+	Path        string `json:"path"`
+	Size        int64  `json:"size"`
+	PartialHash string `json:"partialHash,omitempty"`
+	FullHash    string `json:"fullHash,omitempty"`
 }
 
 // DuplicateGroup is a set of byte-identical files.
@@ -55,7 +46,7 @@ type DuplicateGroup struct {
 // Report is the JSON document written after every scan.
 type Report struct {
 	GeneratedAt    int64            `json:"generatedAt"`
-	Libraries      []int            `json:"librariesScanned"`
+	Root           string           `json:"root"`
 	FilesScanned   int              `json:"filesScanned"`
 	Groups         []DuplicateGroup `json:"duplicateGroups"`
 	TotalDuplicate int              `json:"totalDuplicateFiles"`
@@ -84,10 +75,10 @@ func PartialHash(path string, size int64) (string, error) {
 	head := int64(4 << 20)
 	mid := int64(2 << 20)
 	tail := int64(2 << 20)
-	for _, off := range [3]int64{0, (size - head - tail) / 2 - mid/2, size - tail} {
+	for _, off := range [3]int64{0, (size-head-tail)/2 - mid/2, size - tail} {
 		n := head
 		switch off {
-		case (size - head - tail) / 2 - mid / 2:
+		case (size-head-tail)/2 - mid/2:
 			n = mid
 		case size - tail:
 			n = tail
@@ -116,15 +107,6 @@ func FullHash(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// openPath returns the real path to open: GuestPath when set (plugin
-// sandbox), otherwise Path (CLI scanner on a desktop).
-func (r *FileRecord) openPath() string {
-	if r.GuestPath != "" {
-		return r.GuestPath
-	}
-	return r.Path
-}
-
 // FindDuplicates runs stages 1–3 over records and returns duplicate
 // groups. hashes caches previously computed full hashes by path, so
 // unchanged files don't need re-hashing; it is updated in place.
@@ -145,9 +127,9 @@ func FindDuplicates(records []FileRecord, hashes map[string]string) ([]Duplicate
 		// Stage 2: partial hash.
 		byPartial := map[string][]FileRecord{}
 		for _, r := range sameSize {
-			ph, err := PartialHash(r.openPath(), size)
+			ph, err := PartialHash(r.Path, size)
 			if err != nil {
-				errs = append(errs, fmt.Sprintf("partial hash %s: %v", r.openPath(), err))
+				errs = append(errs, fmt.Sprintf("partial hash %s: %v", r.Path, err))
 				continue
 			}
 			r.PartialHash = ph
@@ -160,15 +142,15 @@ func FindDuplicates(records []FileRecord, hashes map[string]string) ([]Duplicate
 				continue
 			}
 			for _, r := range cands {
-				h := hashes[r.openPath()]
+				h := hashes[r.Path]
 				if h == "" {
 					var err error
-					h, err = FullHash(r.openPath())
+					h, err = FullHash(r.Path)
 					if err != nil {
-						errs = append(errs, fmt.Sprintf("full hash %s: %v", r.openPath(), err))
+						errs = append(errs, fmt.Sprintf("full hash %s: %v", r.Path, err))
 						continue
 					}
-					hashes[r.openPath()] = h
+					hashes[r.Path] = h
 				}
 				r.FullHash = h
 				byFull[h] = append(byFull[h], r)
@@ -178,7 +160,7 @@ func FindDuplicates(records []FileRecord, hashes map[string]string) ([]Duplicate
 			if len(files) < 2 {
 				continue
 			}
-			sort.Slice(files, func(i, j int) bool { return files[i].openPath() < files[j].openPath() })
+			sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
 			g := DuplicateGroup{
 				Hash:        hash,
 				Size:        size,
@@ -194,7 +176,6 @@ func FindDuplicates(records []FileRecord, hashes map[string]string) ([]Duplicate
 }
 
 // CollectFLAC walks root (recursively) and returns every .flac file.
-// In the plugin, root is a sandbox mount like /libraries/1.
 func CollectFLAC(root string) ([]FileRecord, error) {
 	var out []FileRecord
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
@@ -202,7 +183,7 @@ func CollectFLAC(root string) ([]FileRecord, error) {
 			return nil // skip unreadable entries, keep scanning
 		}
 		if d.IsDir() {
-			// Never descend into the plugin's own quarantine/storage.
+			// Never descend into the quarantine folder.
 			name := strings.ToLower(d.Name())
 			if name == ".quarantine" || name == "quarantine" {
 				return fs.SkipDir
@@ -216,7 +197,7 @@ func CollectFLAC(root string) ([]FileRecord, error) {
 		if err != nil || info.Size() == 0 {
 			return nil
 		}
-		out = append(out, FileRecord{Path: path, GuestPath: path, Size: info.Size()})
+		out = append(out, FileRecord{Path: path, Size: info.Size()})
 		return nil
 	})
 	if err != nil {
@@ -227,10 +208,10 @@ func CollectFLAC(root string) ([]FileRecord, error) {
 }
 
 // BuildReport assembles the final report document.
-func BuildReport(libraries []int, scanned int, groups []DuplicateGroup, errs []string, generatedAt int64) Report {
+func BuildReport(root string, scanned int, groups []DuplicateGroup, errs []string, generatedAt int64) Report {
 	rep := Report{
 		GeneratedAt:  generatedAt,
-		Libraries:    libraries,
+		Root:         root,
 		FilesScanned: scanned,
 		Groups:       groups,
 		Errors:       errs,

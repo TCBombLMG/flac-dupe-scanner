@@ -1,0 +1,2 @@
+# Keep shell scripts LF on every platform so they run on Linux as-is.
+*.sh text eol=lf

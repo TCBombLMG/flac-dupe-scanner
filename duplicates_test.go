@@ -7,7 +7,7 @@ import (
 )
 
 // makeFLAC writes a fake "FLAC" file (content is arbitrary bytes — the
-// scanner only looks at size + hash, like the real plugin).
+// scanner only looks at size + hash).
 func makeFLAC(t *testing.T, dir, name string, content []byte) string {
 	t.Helper()
 	p := filepath.Join(dir, name)
@@ -40,9 +40,6 @@ func TestFindDuplicates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := range records {
-		records[i].GuestPath = ""
-	}
 	if len(records) != 4 {
 		t.Fatalf("expected 4 FLAC records, got %d: %+v", len(records), records)
 	}
@@ -68,7 +65,7 @@ func TestFindDuplicates(t *testing.T) {
 }
 
 func TestBuildReport(t *testing.T) {
-	rep := BuildReport([]int{1}, 10, nil, nil, 123)
+	rep := BuildReport("/music", 10, nil, nil, 123)
 	if rep.FilesScanned != 10 || rep.TotalDuplicate != 0 || rep.WastedBytes != 0 {
 		t.Fatalf("bad report: %+v", rep)
 	}

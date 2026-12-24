@@ -1,8 +1,6 @@
 // Command-line FLAC duplicate scanner.
 //
-// Uses the exact same detection core as the Navidrome plugin
-// (../plugin/duplicates.go, copied here so each module builds on its
-// own). Run it against the folder Navidrome serves your music from:
+// Run it against your music folder:
 //
 //	go run . --dir D:\Music [--remove] [--report duplicates.json]
 //
@@ -46,15 +44,10 @@ func run(dir string, remove bool, reportPath string) error {
 	if err != nil {
 		return err
 	}
-	// The CLI scanner opens files by their real path, so GuestPath
-	// must be cleared (CollectFLAC sets it for the plugin sandbox).
-	for i := range records {
-		records[i].GuestPath = ""
-	}
 
 	hashCache := map[string]string{}
 	groups, errs := FindDuplicates(records, hashCache)
-	rep := BuildReport([]int{0}, len(records), groups, errs, time.Now().Unix())
+	rep := BuildReport(abs, len(records), groups, errs, time.Now().Unix())
 
 	fmt.Printf("Scanned %d FLAC files in %s\n", len(records), abs)
 	if len(groups) == 0 {
