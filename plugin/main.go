@@ -1,0 +1,266 @@
+// FLAC Duplicate Finder — a Navidrome plugin.
+//
+// It scans the FLAC files accessible through the Library host service for
+// exact duplicates (identical size + identical SHA-256), writes a JSON
+// report to the plugin's private storage, and — only when the admin has
+// enabled it in the plugin settings AND granted write access — moves
+// duplicate copies into a quarantine folder inside plugin storage, where
+// they can be inspected and deleted by hand. It NEVER hard-deletes a
+// music file.
+//
+// Build (TinyGo):
+//
+//	tinygo build -o plugin.wasm -target wasip1 -buildmode=c-shared .
+//	zip -j flac-duplicate-finder.ndp manifest.json plugin.wasm
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/navidrome/navidrome/plugins/pdk/go/host"
+	"github.com/navidrome/navidrome/plugins/pdk/go/lifecycle"
+	"github.com/navidrome/navidrome/plugins/pdk/go/pdk"
+	"github.com/navidrome/navidrome/plugins/pdk/go/scheduler"
+	"github.com/navidrome/navidrome/plugins/pdk/go/taskworker"
+)
+
+const (
+	queueName   = "flac-duplicate-scan"
+	reportFile  = "report.json"
+	manifestLog = "FLAC Duplicate Finder"
+)
+
+type finderPlugin struct{}
+
+// --- capability registration -------------------------------------------------
+
+func init() {
+	lifecycle.Register(&finderPlugin{})
+	scheduler.Register(&finderPlugin{})
+	taskworker.Register(&finderPlugin{})
+}
+
+// --- Lifecycle: OnInit sets up the queue and (optionally) the cron scan -----
+
+func (p *finderPlugin) OnInit() error {
+	// Create the scan queue if it doesn't exist yet. TaskCreateQueue
+	// errors when the queue already exists, which is fine on reload.
+	if err := host.TaskCreateQueue(queueName, host.QueueConfig{
+		Concurrency: 1,
+		MaxRetries:  1,
+		BackoffMs:   5000,
+		RetentionMs: 7 * 24 * 3600 * 1000, // keep results for a week
+	}); err != nil {
+		pdk.Log(pdk.LogWarn, manifestLog+": queue may already exist: "+err.Error())
+	}
+
+	cron := configString("scan_cron")
+	if cron != "" {
+		id, err := host.SchedulerScheduleRecurring(cron, "scan", "flac-duplicate-scan")
+		if err != nil {
+			pdk.Log(pdk.LogError, manifestLog+": failed to schedule scan ("+cron+"): "+err.Error())
+		} else {
+			pdk.Log(pdk.LogInfo, fmt.Sprintf("%s: scheduled scan %q (id=%s)", manifestLog, cron, id))
+		}
+	} else {
+		pdk.Log(pdk.LogInfo, manifestLog+": no cron set — scans run on demand via the `scan-now` task payload (see README).")
+	}
+	return nil
+}
+
+// --- SchedulerCallback: enqueue a scan task ----------------------------------
+
+func (p *finderPlugin) OnCallback(req scheduler.SchedulerCallbackRequest) error {
+	_, err := host.TaskEnqueue(queueName, []byte(req.Payload))
+	if err != nil {
+		pdk.Log(pdk.LogError, manifestLog+": enqueue failed: "+err.Error())
+		return err
+	}
+	return nil
+}
+
+// --- TaskWorker: do the actual scan ------------------------------------------
+
+type taskPayload struct {
+	// Action is "scan" (report only) or "quarantine" (also move
+	// duplicates to quarantine). Empty means "scan".
+	Action string `json:"action"`
+	// LibraryIDs, when non-empty, restricts the scan to those libraries.
+	LibraryIDs []int `json:"libraryIds,omitempty"`
+}
+
+func (p *finderPlugin) OnTaskExecute(req taskworker.TaskExecuteRequest) (string, error) {
+	var payload taskPayload
+	if len(req.Payload) > 0 {
+		_ = json.Unmarshal(req.Payload, &payload) // tolerate plain "scan" text
+	}
+	action := payload.Action
+	if action == "" {
+		action = "scan"
+	}
+
+	libs, err := host.LibraryGetAllLibraries()
+	if err != nil {
+		return "", fmt.Errorf("list libraries: %w", err)
+	}
+	want := map[int32]bool{}
+	for _, id := range payload.LibraryIDs {
+		want[int32(id)] = true
+	}
+
+	storageDir := host.StorageGetStoragePath()
+	if storageDir == "" {
+		storageDir = "/storage"
+	}
+
+	var records []FileRecord
+	var libIDs []int
+	var errs []string
+	for _, lib := range libs {
+		if len(want) > 0 && !want[lib.ID] {
+			continue
+		}
+		root := lib.MountPoint
+		if root == "" {
+			root = fmt.Sprintf("/libraries/%d", lib.ID)
+		}
+		found, err := CollectFLAC(root)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("library %d (%s): %v", lib.ID, lib.Name, err))
+			continue
+		}
+		records = append(records, found...)
+		libIDs = append(libIDs, int(lib.ID))
+		pdk.Log(pdk.LogInfo, fmt.Sprintf("%s: library %d %q: %d FLAC files", manifestLog, lib.ID, lib.Name, len(found)))
+	}
+
+	// Reuse cached full hashes so unchanged files are not re-read.
+	hashCache := loadHashCache(storageDir)
+	groups, derrs := FindDuplicates(records, hashCache)
+	errs = append(errs, derrs...)
+	saveHashCache(storageDir, hashCache)
+
+	rep := BuildReport(libIDs, len(records), groups, errs, time.Now().Unix())
+	data, _ := MarshalReport(rep)
+	if err := os.WriteFile(filepath.Join(storageDir, reportFile), data, 0o600); err != nil {
+		errs = append(errs, "write report: "+err.Error())
+	}
+
+	summary := fmt.Sprintf("%s: scanned %d FLAC files in %d libraries, found %d duplicate group(s), %d duplicate file(s), %.1f MiB reclaimable",
+		manifestLog, len(records), len(libIDs), len(groups), rep.TotalDuplicate, float64(rep.WastedBytes)/(1024*1024))
+	pdk.Log(pdk.LogInfo, summary)
+
+	if action == "quarantine" {
+		moved, qerrs := quarantineDuplicates(groups, storageDir)
+		errs = append(errs, qerrs...)
+		summary += fmt.Sprintf("; quarantined %d duplicate file(s) to %s/quarantine", moved, storageDir)
+		pdk.Log(pdk.LogInfo, summary)
+	}
+	return summary, nil
+}
+
+// --- quarantine (move, never delete) ------------------------------------------
+
+// quarantineDuplicates copies each duplicate (not the keeper) into
+// <storage>/quarantine/<library>/<relative path> and then removes the
+// original from the library. This requires the admin to have granted
+// write access; without it os.Remove fails and is reported, leaving the
+// library untouched (the copy in quarantine is then a spare copy).
+func quarantineDuplicates(groups []DuplicateGroup, storageDir string) (int, []string) {
+	if !configBool("auto_quarantine") {
+		// The task payload explicitly asked, but the admin setting is
+		// the safety switch — honour it.
+		return 0, []string{"quarantine requested but auto_quarantine is disabled in plugin settings; nothing moved"}
+	}
+	moved := 0
+	var errs []string
+	for _, g := range groups {
+		for _, dup := range g.Duplicates {
+			src := dup.openPath()
+			// /libraries/<id>/<rest> -> quarantine/<id>/<rest>
+			rest := strings.TrimPrefix(src, "/libraries/")
+			dst := filepath.Join(storageDir, "quarantine", filepath.FromSlash(rest))
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				errs = append(errs, fmt.Sprintf("quarantine %s: mkdir: %v", src, err))
+				continue
+			}
+			if err := copyFile(src, dst); err != nil {
+				errs = append(errs, fmt.Sprintf("quarantine %s: copy: %v", src, err))
+				continue
+			}
+			if err := os.Remove(src); err != nil {
+				errs = append(errs, fmt.Sprintf("quarantine %s: remove original (write access granted?): %v", src, err))
+				continue
+			}
+			moved++
+		}
+	}
+	return moved, errs
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+// --- hash cache (persisted in plugin storage) --------------------------------
+
+func loadHashCache(storageDir string) map[string]string {
+	out := map[string]string{}
+	data, err := os.ReadFile(filepath.Join(storageDir, "hash-cache.json"))
+	if err != nil {
+		return out
+	}
+	_ = json.Unmarshal(data, &out)
+	return out
+}
+
+func saveHashCache(storageDir string, cache map[string]string) {
+	data, err := json.Marshal(cache)
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(filepath.Join(storageDir, "hash-cache.json"), data, 0o600)
+}
+
+// --- config helpers ------------------------------------------------------------
+
+func configString(key string) string {
+	if v, ok := host.ConfigGet(key); ok {
+		return strings.TrimSpace(v)
+	}
+	if v, ok := pdk.GetConfig(key); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+func configBool(key string) bool {
+	s := configString(key)
+	if s == "" {
+		return false
+	}
+	b, err := strconv.ParseBool(s)
+	return err == nil && b
+}
+
+func main() {}

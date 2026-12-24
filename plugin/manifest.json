@@ -1,0 +1,52 @@
+{
+  "name": "FLAC Duplicate Finder",
+  "author": "Navidrome user",
+  "version": "1.0.0",
+  "description": "Scans FLAC files in your Navidrome libraries for exact duplicates (same file size + same SHA-256 hash). Writes a report, and can optionally move duplicates to a quarantine folder for review — it never hard-deletes files.",
+  "website": "https://www.navidrome.org/docs/usage/features/plugins/",
+  "config": {
+    "schema": {
+      "type": "object",
+      "properties": {
+        "scan_cron": {
+          "type": "string",
+          "title": "Scan schedule (cron expression)",
+          "description": "Leave empty to only scan on demand (see README). Example: 0 4 * * 0 = Sundays 04:00.",
+          "default": ""
+        },
+        "auto_quarantine": {
+          "type": "boolean",
+          "title": "Automatically quarantine duplicates after a scan",
+          "description": "WARNING: moves duplicate FLACs (all but the keeper) to the plugin quarantine folder. They are NOT deleted permanently. Default off — scans are report-only.",
+          "default": false
+        },
+        "only_same_size_groups": {
+          "type": "boolean",
+          "title": "Only hash same-size groups (recommended)",
+          "description": "Always on in practice: files of different sizes can never be exact duplicates, so only same-size files are hashed.",
+          "default": true
+        }
+      }
+    }
+  },
+  "permissions": {
+    "library": {
+      "reason": "List libraries and read FLAC files under /libraries/<id> to hash them",
+      "filesystem": true
+    },
+    "storage": {
+      "reason": "Store the duplicate report and the quarantine folder for removed duplicates"
+    },
+    "scheduler": {
+      "reason": "Run the duplicate scan on the configured cron schedule"
+    },
+    "taskqueue": {
+      "reason": "Run long scans as background tasks (each plugin call is time-limited)",
+      "maxConcurrency": 1,
+      "maxTaskDuration": 1800
+    },
+    "cache": {
+      "reason": "Remember file hashes between scans so unchanged files are not re-hashed"
+    }
+  }
+}
