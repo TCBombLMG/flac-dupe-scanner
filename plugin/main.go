@@ -248,20 +248,20 @@ func copyFile(src, dst string) error {
 	return out.Close()
 }
 
-// writeStorageFile writes name (relative to the plugin storage folder)
-// using the Storage host service.
+// writeStorageFile writes name (relative to the plugin storage folder).
+//
+// Deliberately uses ONLY the WASI filesystem mount (/storage), not the
+// host.StorageCreate/StorageOpen stream APIs: those rely on the
+// stream_read/stream_write/stream_copy host functions ("Streams"
+// feature), which only exist in Navidrome builds from late Nov 2026
+// onward (post-v0.66). On older binaries the module fails to instantiate
+// with: "stream_write" is not exported in module "extism:host/user".
+// The /storage WASI mount has existed since the Storage permission was
+// introduced, so this path works on every Navidrome that supports
+// plugin storage.
 func writeStorageFile(storageDir, name string, data []byte) error {
-	// Preferred: the host Storage service, addressed relative to the
-	// storage folder ("report.json", not "/storage/report.json").
-	if w, err := host.StorageCreate(name); err == nil {
-		if _, err := w.Write(data); err != nil {
-			w.Close()
-			return err
-		}
-		return w.Close()
-	}
-	// Fallback: direct write at the guest mount path.
-	return os.WriteFile(filepath.Join(storageDir, name), data, 0o600)
+	_ = storageDir // kept for signature compatibility; path is under /storage
+	return os.WriteFile("/storage/"+name, data, 0o600)
 }
 
 // --- hash cache (persisted in plugin storage) --------------------------------
